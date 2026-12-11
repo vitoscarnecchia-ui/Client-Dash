@@ -1,4 +1,4 @@
-import { signInWithPopup, type User } from 'firebase/auth';
+import { getCurrentUser, type AppUser as User } from '../auth.ts';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -61,7 +61,6 @@ import {
   type LiveRouteSummary,
 } from './ListingGoogleMaps.tsx';
 import { AVATAR_AGENT, STATIC_LISTINGS } from '../data/seedCatalog.ts';
-import { auth, googleProvider } from '../firebase.ts';
 import {
   enrollSearchMemberFs,
   saveListingCmaConfigFs,
@@ -564,26 +563,22 @@ export function PropertyShowcasePage({
     setCmaSaveFeedback('');
     setCmaSaveError('');
     try {
-      let currentUser = auth.currentUser;
+      const currentUser = getCurrentUser();
       if (!currentUser) {
-        const cred = await signInWithPopup(auth, googleProvider);
-        currentUser = cred.user;
+        setCmaSaveError('Please sign in with your username and password on Portal Entry before saving Listing Agent CMA changes.');
+        return;
       }
       const saved = await saveListingCmaConfigFs(currentUser, cmaConfig);
       setCmaConfig(saved);
       setCmaDraftDirty(false);
       if (onCmaConfigSaved) onCmaConfigSaved(saved);
       setCmaSaveFeedback(
-        `Listing Agent CMA criteria & partner links saved to Cloud Firestore for ${activeListing.address}.`,
+        `Listing Agent CMA criteria & partner links saved locally for ${activeListing.address}.`,
       );
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Unable to save Listing Agent CMA configuration.';
-      setCmaSaveError(
-        msg.includes('popup-closed-by-user')
-          ? 'Google Sign-In was closed before saving Listing Agent CMA changes.'
-          : msg,
-      );
+      setCmaSaveError(msg);
     } finally {
       setSavingCmaConfig(false);
     }
@@ -729,10 +724,10 @@ export function PropertyShowcasePage({
     setEnrollBusy(true);
     setEnrollError('');
     try {
-      let currentUser = auth.currentUser;
+      const currentUser = getCurrentUser();
       if (!currentUser) {
-        const cred = await signInWithPopup(auth, googleProvider);
-        currentUser = cred.user;
+        setEnrollError('Please sign in or create an account on Portal Entry to enroll and save alerts.');
+        return;
       }
       const profile = await enrollSearchMemberFs(currentUser, {
         memberName: enrollName.trim() || currentUser.displayName || 'Search Member',

@@ -1,15 +1,12 @@
 import {
-  createUserWithEmailAndPassword,
+  getCurrentUser,
+  isAdminUser,
   onAuthStateChanged,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+  signInWithCredentials,
+  signOutUser,
+  signUpWithCredentials,
+  type AppUser as User,
+} from './auth.ts';
 import {
   Bell,
   Bot,
@@ -53,7 +50,11 @@ import { IntegrationsAndReports } from './components/IntegrationsAndReports.tsx'
 import { LeadSiteStudio } from './components/LeadSiteStudio.tsx';
 import { MessagingHub } from './components/MessagingHub.tsx';
 import { OfferLadderHub } from './components/OfferLadderHub.tsx';
-import { PortalEntry, type PortalEntryAuthOptions } from './components/PortalEntry.tsx';
+import {
+  PortalEntry,
+  type CredentialsAuthPayload,
+  type PortalEntryAuthOptions,
+} from './components/PortalEntry.tsx';
 import { PropertyShowcasePage } from './components/PropertyShowcasePage.tsx';
 import { PublicLeadSiteView } from './components/PublicLeadSiteView.tsx';
 import { ResilientImage } from './components/ResilientImage.tsx';
@@ -69,17 +70,6 @@ import { VendorPortal } from './components/VendorPortal.tsx';
 import { WealthEquityEngine } from './components/WealthEquityEngine.tsx';
 import type { GanttBlueprintTask } from './data/ganttBlueprint.ts';
 import { AVATAR_AGENT, AVATAR_BUYER, STATIC_LISTINGS } from './data/seedCatalog.ts';
-import {
-  OperationType,
-  auth,
-  db,
-  ensureFirestoreOnline,
-  googleProvider,
-  handleFirestoreError,
-  isAdminEmail,
-  isFirestoreOfflineError,
-  withFirestoreRetry,
-} from './firebase.ts';
 import {
   activateBuyAndSellTransitionFs,
   addBlackoutFs,
@@ -116,6 +106,7 @@ import {
   downloadDocumentClient,
   ensureUserAndSeedWorkspace,
   generateReportFs,
+  getSavedUserProfile,
   joinHouseholdByInviteFs,
   markAllNotificationsReadFs,
   markNotificationReadFs,
@@ -397,26 +388,6 @@ const ROLE_TITLES: Record<UserRole, string> = {
   vendor: 'Contractor & Vendor Partner',
 };
 
-function isStructuredFirestoreError(err: unknown): err is Error {
-  if (!(err instanceof Error)) return false;
-  try {
-    const parsed = JSON.parse(err.message);
-    return Boolean(parsed && typeof parsed.error === 'string' && 'operationType' in parsed);
-  } catch {
-    return false;
-  }
-}
-
-function isOfflineStructuredError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (isFirestoreOfflineError(err)) return true;
-  try {
-    const parsed = JSON.parse(err.message);
-    return Boolean(parsed && typeof parsed.error === 'string' && isFirestoreOfflineError(new Error(parsed.error)));
-  } catch {
-    return false;
-  }
-}
 
 function parseListingHash(): { active: boolean; listingId: string } {
   if (typeof window === 'undefined') return { active: false, listingId: 'prop-1' };
@@ -714,7 +685,7 @@ function AppContent() {
           avatarUrl:
             user.photoURL ||
             (resolvedRole === 'buyer' ? AVATAR_BUYER : AVATAR_AGENT),
-          vendorTier: isAdminEmail(user.email) ? 'premium' : 'free',
+          vendorTier: isAdminUser(user) ? 'premium' : 'free',
         };
         setSession(nextSession);
         setTxId(result.txId);
@@ -722,18 +693,9 @@ function AppContent() {
         setPreviousVisitAt(result.previousVisitAt);
         pickDefaultTab(resolvedRole);
       } catch (err) {
-        if (isOfflineStructuredError(err)) {
-          void ensureFirestoreOnline();
-          setErrorMsg(
-            'Unable to reach Firestore while offline. Please verify your connection and retry.',
-          );
-        } else if (isStructuredFirestoreError(err)) {
-          setFatalError(err);
-        } else {
-          setErrorMsg(
-            err instanceof Error ? err.message : 'Unable to initialize Firestore workspace.',
-          );
-        }
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Unable to initialize workspace.',
+        );
       } finally {
         setLoading(false);
       }
@@ -741,10 +703,10 @@ function AppContent() {
     [pickDefaultTab],
   );
 
-  // Firebase Authentication listener (runs once on mount)
+  // Google Account authentication listener (runs once on mount)
   useEffect(() => {
     let active = true;
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    const unsub = onAuthStateChanged(async (user) => {
       if (!active) return;
       setAuthUser(user);
       if (!user) {
@@ -755,44 +717,17 @@ function AppContent() {
         return;
       }
 
-      // Hold unverified email/password users at PortalEntry until email link is confirmed
-      if (!user.emailVerified) {
-        setSession(null);
-        setTxId(null);
-        setWorkspace(null);
-        setAuthReady(true);
-        return;
-      }
-
-      // Restore existing user profile role if already registered in Firestore
+      // Restore existing saved role from local workspace profile
       try {
-        const userRef = doc(db, 'users', user.uid);
-        const snap = await withFirestoreRetry(() => getDoc(userRef));
-        if (active && snap.exists()) {
-          const data = snap.data();
-          const savedRole = (data.portalRole as UserRole) || 'buyer';
-          const savedSlot =
-            (data.ownerSlot as 'owner_1' | 'owner_2' | 'standard') || 'owner_1';
+        const saved = getSavedUserProfile(user.uid);
+        if (active && saved) {
           const effectiveRole: UserRole =
-            savedRole === 'agent' && !isAdminEmail(user.email) ? 'buyer' : savedRole;
-          await activateWorkspaceForUser(user, effectiveRole, { ownerSlot: savedSlot });
+            saved.portalRole === 'agent' && !isAdminUser(user) ? 'buyer' : saved.portalRole;
+          await activateWorkspaceForUser(user, effectiveRole, { ownerSlot: saved.ownerSlot });
         }
       } catch (error) {
-        if (isFirestoreOfflineError(error)) {
-          void ensureFirestoreOnline();
-          if (active) {
-            setErrorMsg(
-              'Firestore connection is temporarily offline. Please check your network and retry.',
-            );
-          }
-        } else {
-          try {
-            handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
-          } catch (wrapped) {
-            if (active && wrapped instanceof Error) {
-              setFatalError(wrapped);
-            }
-          }
+        if (active) {
+          setErrorMsg(error instanceof Error ? error.message : 'Could not restore workspace.');
         }
       } finally {
         if (active) setAuthReady(true);
@@ -805,9 +740,9 @@ function AppContent() {
     };
   }, [activateWorkspaceForUser]);
 
-  // Attach Firestore real-time onSnapshot listeners ONLY when auth is ready and user + session are active
+  // Attach local workspace listeners when Google auth and session are active
   useEffect(() => {
-    if (!authReady || !authUser || !authUser.emailVerified || !session || !txId) {
+    if (!authReady || !authUser || !session || !txId) {
       setAitcChecklists([]);
       setWealthProfile(null);
       return;
@@ -826,11 +761,7 @@ function AppContent() {
         setWealthProfile(profile);
       });
     } catch (err) {
-      if (isStructuredFirestoreError(err)) {
-        setFatalError(err);
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Real-time sync failed.');
-      }
+      setErrorMsg(err instanceof Error ? err.message : 'Workspace sync failed.');
     }
     return () => {
       if (unsubscribe) unsubscribe();
@@ -888,7 +819,7 @@ function AppContent() {
     });
     const unsubCrmSync = subscribeToCrmSyncLogsFs(
       authUser.uid,
-      isAdminEmail(authUser.email),
+      isAdminUser(authUser),
       (logs) => {
         setCrmSyncLogs(logs);
       },
@@ -938,33 +869,22 @@ function AppContent() {
 
   const handleEnterPortal = useCallback(
     async (role: UserRole, options?: PortalEntryAuthOptions) => {
+      const user = getCurrentUser();
+      if (!user) {
+        setPortalPreferredRole(role);
+        setPreviewPortal(true);
+        setPreviewSearch(false);
+        setPreviewListing(false);
+        setPreviewGantt(false);
+        setErrorMsg('Please log in or create an account to enter the workspace.');
+        return;
+      }
       setLoading(true);
       setErrorMsg('');
       try {
-        let user = auth.currentUser;
-        if (!user) {
-          const cred = await signInWithPopup(auth, googleProvider);
-          user = cred.user;
-          setAuthUser(user);
-        }
         await activateWorkspaceForUser(user, role, options);
       } catch (err) {
-        if (isOfflineStructuredError(err)) {
-          void ensureFirestoreOnline();
-          setErrorMsg(
-            'Unable to reach Firestore while offline. Please verify your connection and retry.',
-          );
-        } else if (isStructuredFirestoreError(err)) {
-          setFatalError(err);
-        } else {
-          const msg =
-            err instanceof Error ? err.message : 'Google Sign-In could not be completed.';
-          setErrorMsg(
-            msg.includes('popup-closed-by-user')
-              ? 'Google Sign-In popup was closed before completing authentication.'
-              : msg,
-          );
-        }
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to enter workspace.');
       } finally {
         setLoading(false);
       }
@@ -972,114 +892,30 @@ function AppContent() {
     [activateWorkspaceForUser],
   );
 
-  const handleEmailPasswordAuth = useCallback(
-    async (payload: {
-      mode: 'signin' | 'signup';
-      email: string;
-      password: string;
-      displayName?: string;
-      role: UserRole;
-      ownerSlot: 'owner_1' | 'owner_2' | 'standard';
-      joinInviteCode?: string;
-    }) => {
+  const handleCredentialsAuth = useCallback(
+    async (
+      payload: CredentialsAuthPayload,
+      role: UserRole,
+      options?: PortalEntryAuthOptions,
+    ) => {
       setLoading(true);
       setErrorMsg('');
       try {
-        if (payload.mode === 'signup') {
-          const cred = await createUserWithEmailAndPassword(
-            auth,
-            payload.email.trim(),
-            payload.password,
-          );
-          if (payload.displayName?.trim()) {
-            await updateProfile(cred.user, { displayName: payload.displayName.trim() });
-          }
-          await sendEmailVerification(cred.user);
-          setAuthUser(cred.user);
-          setOwnerSlot(payload.ownerSlot);
-          if (cred.user.emailVerified) {
-            await activateWorkspaceForUser(cred.user, payload.role, {
-              ownerSlot: payload.ownerSlot,
-              joinInviteCode: payload.joinInviteCode,
-            });
-          }
-          return;
-        }
-
-        const cred = await signInWithEmailAndPassword(
-          auth,
-          payload.email.trim(),
-          payload.password,
-        );
-        setAuthUser(cred.user);
-        setOwnerSlot(payload.ownerSlot);
-        if (cred.user.emailVerified) {
-          await activateWorkspaceForUser(cred.user, payload.role, {
-            ownerSlot: payload.ownerSlot,
-            joinInviteCode: payload.joinInviteCode,
-          });
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Authentication error.';
-        if (msg.includes('auth/operation-not-allowed')) {
-          setErrorMsg(
-            'Email/Password login is not enabled in Firebase Authentication yet. Enable Email/Password under Authentication -> Sign-in method in Firebase Console, or sign in with Google.',
-          );
-        } else if (msg.includes('auth/email-already-in-use')) {
-          setErrorMsg(
-            'An account with this email already exists. Use Sign In with your password, Reset Password, or Google Sign-In.',
-          );
-        } else if (
-          msg.includes('auth/invalid-credential') ||
-          msg.includes('auth/wrong-password') ||
-          msg.includes('auth/user-not-found')
-        ) {
-          setErrorMsg('Invalid email or password. Double-check your entry or click Reset Password.');
-        } else if (msg.includes('auth/weak-password')) {
-          setErrorMsg('Please choose a stronger password (at least 6 characters).');
-        } else {
-          setErrorMsg(msg);
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [activateWorkspaceForUser],
-  );
-
-  const handleResendVerification = useCallback(async () => {
-    if (!auth.currentUser) return;
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      await sendEmailVerification(auth.currentUser);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to send verification email.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const handleRefreshVerification = useCallback(
-    async (role: UserRole, options?: PortalEntryAuthOptions) => {
-      if (!auth.currentUser) return;
-      setLoading(true);
-      setErrorMsg('');
-      try {
-        await auth.currentUser.reload();
-        await auth.currentUser.getIdToken(true);
-        const refreshed = auth.currentUser;
-        setAuthUser(refreshed);
-        if (!refreshed.emailVerified) {
-          setErrorMsg(
-            'Email is not verified yet — open your verification link first, then click "I Verified — Continue".',
-          );
-          return;
-        }
-        await activateWorkspaceForUser(refreshed, role, options);
+        const user =
+          payload.mode === 'signup'
+            ? await signUpWithCredentials(payload.username, payload.password, payload.displayName)
+            : await signInWithCredentials(payload.username, payload.password);
+        setAuthUser(user);
+        const targetRole: UserRole =
+          role === 'agent' && !isAdminUser(user) ? 'buyer' : role;
+        await activateWorkspaceForUser(user, targetRole, options);
       } catch (err) {
         setErrorMsg(
-          err instanceof Error ? err.message : 'Could not verify email confirmation status.',
+          err instanceof Error
+            ? err.message
+            : payload.mode === 'signup'
+              ? 'Unable to create account.'
+              : 'Invalid username or password.',
         );
       } finally {
         setLoading(false);
@@ -1087,15 +923,6 @@ function AppContent() {
     },
     [activateWorkspaceForUser],
   );
-
-  const handleSendPasswordReset = useCallback(async (email: string) => {
-    setErrorMsg('');
-    try {
-      await sendPasswordResetEmail(auth, email.trim());
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to send password reset email.');
-    }
-  }, []);
 
   const handleSwitchRole = useCallback(
     async (nextRole: UserRole) => {
@@ -1116,7 +943,7 @@ function AppContent() {
   const handleSignOut = useCallback(async () => {
     setLoading(true);
     try {
-      await signOut(auth);
+      await signOutUser();
       setSession(null);
       setTxId(null);
       setWorkspace(null);
@@ -1148,14 +975,7 @@ function AppContent() {
     try {
       await fn();
     } catch (err) {
-      if (isOfflineStructuredError(err)) {
-        void ensureFirestoreOnline();
-        setErrorMsg('Connection interrupted while saving. Please try again.');
-      } else if (isStructuredFirestoreError(err)) {
-        setFatalError(err);
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not save change.');
-      }
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save change.');
     }
   }, []);
 
@@ -1194,7 +1014,9 @@ function AppContent() {
     fileDataBase64?: string;
   }) {
     if (!authUser || !txId || !session) return;
-    await runMutation(() => uploadDocumentFs(authUser.uid, txId, session.userName, payload));
+    await runMutation(async () => {
+      await uploadDocumentFs(authUser.uid, txId, session.userName, payload);
+    });
   }
 
   async function handleUpdateDocumentStatus(
@@ -1600,8 +1422,8 @@ function AppContent() {
         (d.complianceSlot && d.complianceSlot === task.triggerDoc.complianceSlot),
     );
     if (!exists) {
-      await runMutation(() =>
-        uploadDocumentFs(authUser.uid, txId, session.userName, {
+      await runMutation(async () => {
+        await uploadDocumentFs(authUser.uid, txId, session.userName, {
           title: task.triggerDoc.docTitle,
           category: task.triggerDoc.category,
           accessScope: task.triggerDoc.accessScope,
@@ -1614,8 +1436,8 @@ function AppContent() {
             signerName: s.signerName,
             stamped: false,
           })),
-        }),
-      );
+        });
+      });
     }
   }
 
@@ -2413,7 +2235,7 @@ function AppContent() {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="bg-white border border-slate-200 rounded-xl px-6 py-5 text-sm text-slate-600">
-          Connecting to Client Dash Firebase workspace...
+          Connecting to Client Dash workspace...
         </div>
       </div>
     );
@@ -2544,7 +2366,11 @@ function AppContent() {
             ? () => {
                 setPreviewSearch(false);
                 if (typeof window !== 'undefined') window.location.hash = '';
-                void handleEnterPortal(isAdminEmail(authUser?.email) ? 'agent' : 'buyer');
+                if (authUser) {
+                  void handleEnterPortal(isAdminUser(authUser) ? 'agent' : 'buyer');
+                } else {
+                  openPortalEntryView();
+                }
               }
             : undefined
         }
@@ -2682,11 +2508,15 @@ function AppContent() {
               type="button"
               onClick={() => {
                 setPreviewGantt(false);
-                void handleEnterPortal(isAdminEmail(authUser?.email) ? 'agent' : 'buyer');
+                if (authUser) {
+                  void handleEnterPortal(isAdminUser(authUser) ? 'agent' : 'buyer');
+                } else {
+                  openPortalEntryView();
+                }
               }}
               className="px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Google Sign-In
+              Sign In
             </button>
           </header>
           <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-8">
@@ -2695,7 +2525,11 @@ function AppContent() {
               onBackToPortalEntry={() => openPortalEntryView()}
               onSignInToActivate={() => {
                 setPreviewGantt(false);
-                void handleEnterPortal(isAdminEmail(authUser?.email) ? 'agent' : 'buyer');
+                if (authUser) {
+                  void handleEnterPortal(isAdminUser(authUser) ? 'agent' : 'buyer');
+                } else {
+                  openPortalEntryView();
+                }
               }}
             />
           </main>
@@ -2703,20 +2537,17 @@ function AppContent() {
       );
     }
 
-    if (previewPortal || (authUser && !authUser.emailVerified)) {
+    if (previewPortal) {
       return (
         <PortalEntry
           authUser={authUser}
           initialRole={
-            portalPreferredRole || (isAdminEmail(authUser?.email) ? 'agent' : 'buyer')
+            portalPreferredRole || (isAdminUser(authUser) ? 'agent' : 'buyer')
           }
           signingIn={loading}
           errorMsg={errorMsg}
           onEnterPortal={handleEnterPortal}
-          onEmailPasswordAuth={handleEmailPasswordAuth}
-          onResendVerification={handleResendVerification}
-          onRefreshVerification={handleRefreshVerification}
-          onSendPasswordReset={handleSendPasswordReset}
+          onCredentialsAuth={handleCredentialsAuth}
           onSignOut={handleSignOut}
           onOpenHomeSearch={() => openHomeSearch()}
           onOpenLeadSite={openPublicSite}
@@ -2749,7 +2580,7 @@ function AppContent() {
   }
 
   const activeNavMeta = visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0];
-  const allowAgentRole = isAdminEmail(authUser.email);
+  const allowAgentRole = isAdminUser(authUser);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
